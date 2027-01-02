@@ -1,5 +1,6 @@
-"""Install one component at a time, using only the Python standard library."""
+"""Install or remove the Codex rules and their local verification skill."""
 import argparse
+import hashlib
 import os
 import shutil
 import tempfile
@@ -11,88 +12,156 @@ START = b"<!-- codex-model-switch:begin -->"
 END = b"<!-- codex-model-switch:end -->"
 FILES = ("SKILL.md", "scripts/check.py")
 
+# Unmodified release 57c4bf9, with line endings normalized to LF.
+OLD_SIGNATURE = "aeebfdcbd0655c76314f5f9ae7e3a00bd22cfe8ffa1ca441771b92426a004a81"
+OLD_SKILL = {
+    "SKILL.md": "ae141ede7eebd6e18dbb7b86c4ffc9f7682ff64df3bf8dabf96194ad63180891",
+    "scripts/check.py": "c338e36ce968a46b8d1e4aeb342f99cb748ccb27510b4826444a07503e2c47f2",
+}
 
-def signature(home, remove):
-    path = home / "AGENTS.md"
-    override = home / "AGENTS.override.md"
-    if override.is_file() and override.read_bytes().strip():
-        path = override
+
+def normalized(data):
+    return data.replace(b"\r\n", b"\n")
+
+
+def digest(data):
+    return hashlib.sha256(normalized(data)).hexdigest()
+
+
+def read_file(path):
     if path.is_symlink():
-        raise ValueError("规则文件为符号链接，请按 README 手动编辑。")
-    original = path.read_bytes() if path.exists() else b""
+        raise ValueError(f"请手动检查符号链接：{path}")
+    return path.read_bytes() if path.exists() else None
+
+
+def rule_change(home, component, remove):
+    override = home / "AGENTS.override.md"
+    path = override if override.is_file() and override.read_bytes().strip() else home / "AGENTS.md"
+    before = read_file(path)
+    original = before or b""
     original.decode("utf-8")
     newline = b"\r\n" if b"\r\n" in original else b"\n"
-    rule = (ROOT / "signature.md").read_text(encoding="utf-8").strip().encode()
-    block = newline * 2 + newline.join([START, rule.replace(b"\n", newline), END, b""])
-    if START in original or END in original:
-        if original.count(START) != 1 or original.count(END) != 1 or block not in original:
-            raise ValueError("署名区块已发生变化，请手动检查，保留已有编辑。")
-        updated = original.replace(block, b"") if remove else original
-    else:
-        updated = original if remove else original + block
-    if updated == original:
-        return path
-    home.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=home, delete=False) as stream:
+    full = (ROOT / "templates" / "AGENTS.md").read_text(encoding="utf-8").strip().encode()
+    signature = (ROOT / "signature.md").read_text(encoding="utf-8").strip().encode()
+    rule = full if component == "all" else signature
+    begin = newline * 2 + START + newline
+    end = newline + END + newline
+    block = begin + rule.replace(b"\n", newline) + end
+
+    if START not in original and END not in original:
+        return path, before, before if remove else original + block
+
+    if original.count(START) != 1 or original.count(END) != 1:
+        raise ValueError(f"规则标记重复或不完整，请检查 {path}")
+    prefix, first, rest = original.partition(begin)
+    body, last, suffix = rest.partition(end)
+    if not first or not last:
+        raise ValueError(f"规则标记已修改，请检查 {path}")
+    if normalized(body) == full:
+        if component == "signature":
+            if remove:
+                raise ValueError("当前已安装整套规则，请使用 python install.py --remove。")
+            return path, before, before
+    elif normalized(body) != signature and digest(body) != OLD_SIGNATURE:
+        raise ValueError(f"规则区块已被编辑，保留原文，请检查 {path}")
+    return path, before, prefix + (b"" if remove else block) + suffix
+
+
+def skill_changes(folder, remove):
+    target = folder / SKILL
+    if target.is_symlink() or (target / "scripts").is_symlink():
+        raise ValueError("技能目录为符号链接，请手动检查。")
+    if target.resolve() == (ROOT / SKILL).resolve():
+        raise ValueError("请从安装目录之外的仓库副本运行安装器。")
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"同名路径已存在：{target}")
+    for name in FILES:
+        path = target / name
+        before = read_file(path)
+        source = (ROOT / SKILL / name).read_bytes()
+        if before is None:
+            if target.exists() and any(target.iterdir()):
+                raise ValueError(f"已有技能目录缺少文件，请先检查 {path}")
+        elif normalized(before) != normalized(source) and digest(before) != OLD_SKILL[name]:
+            raise ValueError(f"同名技能内容不同，保留已有文件：{path}")
+        yield path, before, None if remove else source
+
+
+def replace_file(path, before, after):
+    if after is None:
+        if read_file(path) != before:
+            raise ValueError(f"文件已变化，请重试：{path}")
+        path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
-        stream.write(updated)
+        stream.write(after)
     try:
-        if path.exists():
+        if before is not None:
             shutil.copymode(path, pending)
-        if (path.read_bytes() if path.exists() else b"") != original:
-            raise ValueError("规则文件刚被修改，请重试。")
+        if read_file(path) != before:
+            raise ValueError(f"文件已变化，请重试：{path}")
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)
-    return path
 
 
-def skill(folder, remove):
+def remove_empty_dirs(directories):
+    for directory in directories:
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def install(home, folder, component="all", remove=False):
+    # Validate the entire plan before touching either the rules or the skill.
+    changes = []
+    if component == "skill" and remove:
+        # A full installation needs both components. Reject a dangling reference.
+        rule_change(home, "signature", True)
+    if component in ("skill", "all"):
+        changes.extend(skill_changes(folder, remove))
+    if component in ("signature", "all"):
+        changes.append(rule_change(home, component, remove))
+    if remove:
+        changes.reverse()
+
     target = folder / SKILL
-    if target.is_symlink():
-        raise ValueError("目标为符号链接，请手动检查。")
-    if target.exists():
-        if not target.is_dir():
-            raise ValueError("同名路径已存在。")
-        for name in FILES:
-            installed = target / name
-            if (installed.is_symlink() or installed.parent.is_symlink()
-                    or not installed.is_file()
-                    or installed.read_bytes() != (ROOT / SKILL / name).read_bytes()):
-                raise ValueError("同名技能内容不同，请手动检查。")
-        if remove:
-            if target.resolve() == (ROOT / SKILL).resolve():
-                raise ValueError("拒绝删除项目源码。")
-            for name in FILES:
-                (target / name).unlink()
-            for directory in (target / "scripts", target):
-                if not any(directory.iterdir()):
-                    directory.rmdir()
-    elif not remove:
-        folder.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=folder) as temp:
-            staged = Path(temp) / SKILL
-            (staged / "scripts").mkdir(parents=True)
-            for name in FILES:
-                shutil.copyfile(ROOT / SKILL / name, staged / name)
-            staged.rename(target)
-    return target
+    directories = (target / "scripts", target)
+    new_dirs = [path for path in directories if not path.exists()]
+    applied = []
+    try:
+        for path, before, after in changes:
+            if before != after:
+                replace_file(path, before, after)
+                applied.append((path, before, after))
+    except (OSError, ValueError):
+        for path, before, after in reversed(applied):
+            replace_file(path, after, before)
+        if component != "signature":
+            remove_empty_dirs(new_dirs)
+        raise
+
+    if remove and any(path.parent == target for path, _, _ in applied):
+        remove_empty_dirs(directories)
+    return [path for path, _, _ in applied]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", choices=["signature", "skill"])
+    parser.add_argument("component", choices=["all", "signature", "skill"], nargs="?", default="all")
     parser.add_argument("--remove", action="store_true")
     args = parser.parse_args()
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    folder = Path.home() / ".agents" / "skills"
     try:
-        if args.component == "signature":
-            home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser()
-            path = signature(home, args.remove)
-        else:
-            path = skill(Path.home() / ".agents" / "skills", args.remove)
+        paths = install(home, folder, args.component, args.remove)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print("已检查卸载状态" if args.remove else "已安装", path)
+    if paths:
+        print("已卸载" if args.remove else "已安装", *paths, sep="\n")
+    else:
+        print("文件已处于目标状态。")
 
 
 if __name__ == "__main__":

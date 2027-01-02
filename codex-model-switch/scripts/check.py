@@ -45,10 +45,14 @@ def progress(events, parent, primary, alternate):
     plan = (primary, alternate, primary)
     passed = []
     seen = set()
+    origin_verified = False
     turn = None
     for kind, data in events:
         event = data.get("type") if kind == "event_msg" else None
         if event == "task_started":
+            # A later delegation cannot turn a user-created chat into a new worker.
+            if seen and not origin_verified:
+                break
             turn = data["turn_id"]
             if not turn or turn in seen:
                 raise ValueError("轮次 ID 缺失或重复。")
@@ -65,6 +69,8 @@ def progress(events, parent, primary, alternate):
                 marker = f"<input>【独立工作会话｜问候 {len(passed) + 1}/3】"
                 text = item.get("output") or ""
                 prompted = source in text and marker in text
+                if len(seen) == 1:
+                    origin_verified = prompted
         elif kind == "turn_context":
             contexts.add(data.get("model"))
         elif kind == "token_usage_record":
@@ -79,7 +85,16 @@ def progress(events, parent, primary, alternate):
                 if len(passed) == len(plan):
                     break
             turn = None
-    return {"passed": passed, "ready": len(passed) == len(plan)}
+    ready = len(passed) == len(plan)
+    next_greeting = None
+    if origin_verified and not ready:
+        next_greeting = {"round": len(passed) + 1, "model": plan[len(passed)]}
+    return {
+        "origin_verified": origin_verified,
+        "passed": passed,
+        "ready": ready,
+        "next_greeting": next_greeting,
+    }
 
 
 def main():
